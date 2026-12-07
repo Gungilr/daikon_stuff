@@ -8,7 +8,8 @@ black box a surprise is either a bug or intended behaviour the model had not
 seen yet; a human (or a later stage) would triage the log.
 
 This script scores those logs for EVALUATION ONLY, with the SIR reference v0:
-    revealing input   native stdout of vN differs from v0 on it
+    revealing input   native stdout of vN differs from v0 on it (both stable
+                      over 3 runs; unstable = undefined behaviour, excluded)
     detection         some surprise is a revealing input
     triage cost       surprises inspected before the first revealing one,
                       (a) in time order, (b) oldest broken belief first,
@@ -37,10 +38,17 @@ sys.path.insert(0, HERE)
 import fault_eval as FE  # noqa: E402
 
 
+REPEATS = 3
+
+
 def _native(job):
+    """stdout, or None when it is not stable over REPEATS runs: tcas reads out of
+    bounds for some inputs (undefined behaviour), so its output can depend on
+    the memory layout of the run. Such inputs never count as revealing."""
     exe, x = job
-    return subprocess.run([exe, *map(str, x)], capture_output=True, text=True,
-                          timeout=10).stdout
+    outs = {subprocess.run([exe, *map(str, x)], capture_output=True, text=True,
+                           timeout=10).stdout for _ in range(REPEATS)}
+    return outs.pop() if len(outs) == 1 else None
 
 
 def outputs(exe, inputs, pool):
@@ -104,9 +112,10 @@ def main(argv=None):
             ex = d["executed"]
             surp = [s["input"] for s in d["surprises"]]
             o_v, o_0 = outputs(vexe, ex + surp, pool), outputs(v0, ex + surp, pool)
-            rev = [x != y for x, y in zip(o_v, o_0)]
+            rev = [x is not None and y is not None and x != y for x, y in zip(o_v, o_0)]
             r = evaluate(d, rev[:len(ex)], rev[len(ex):], a.round)
-            r["distinct_outputs"] = len(set(o_v[:len(ex)]))
+            r["distinct_outputs"] = len(set(o_v[:len(ex)]) - {None})
+            r["unstable_inputs"] = sum(x is None or y is None for x, y in zip(o_v, o_0))
             res[v] = r
             print(f"{v:4s} surprises {r['surprises']:4d} (old {r['old_surprises']:3d})  "
                   f"rev exec {r['revealing_executed']:4d}  rev surp {r['revealing_surprises']:3d}  "

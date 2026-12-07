@@ -25,6 +25,13 @@ Two things did **not** pan out:
   replay on the reference, and then plain differential testing (35 of 41) beats
   them.
 
+**Without any reference** (the loop trained only on each faulty binary's own
+traces), a logged surprise was a real failure in **35 of 41** versions. The log
+itself is as long on the correct program as on faulty ones. Ranking it by the
+age of the broken belief, however, finds the failure after a median of **9**
+inspections, against 26 in time order and 34 for a random executed input. See
+"Black-box self-training" below.
+
 ## What was built
 
 **Tracer (flag-gated; all 498 existing tests pass unchanged without the flags):**
@@ -136,7 +143,72 @@ false alarms per trial; afterwards it had 0.
   Differential testing is the better tool whenever the reference can be run on
   every input. The plain loop oracle needs no reference at check time.
 
-## Reading
+## Black-box self-training: no reference anywhere (2026-12-07)
+
+From outside the box, a bug and intended behaviour look the same. So here the
+loop runs **directly on each faulty version vN**, learning only from vN's own
+traces; v0 is not used anywhere in the loop. Every input that refutes a belief
+the model held is logged as a **surprise**, together with each refuted
+invariant's **age**: the runs since Daikon first reported it. The surprise log
+is what a person, or a later stage, would triage.
+
+Scoring is for evaluation only (`blackbox_eval.py`). An input is *revealing*
+when the native stdout of vN differs from v0's. Inputs whose output is not
+stable over 3 runs are excluded. tcas reads out of bounds for some inputs
+(`Alt_Layer_Value = -32`), so its output there depends on memory layout. Before
+this exclusion, v0 appeared to "differ from itself" on one input. The
+correct program v0 gets the same treatment as a **control**: every surprise on
+it is intended behaviour.
+
+Setup: `loop`, 1,000 runs, the same 2 seeds and RNG for every version, one
+trial each.
+
+| | result |
+|---|---|
+| fuzzer executed a revealing input | 38 / 41 versions (v17–v19 never) |
+| **a surprise was a revealing input** | **35 / 41** (32 by a surprise on a belief ≥ 100 runs old) |
+| surprises per run | v0 (control) **134**; faulty versions 94–134, median 122 |
+| P(revealing \| surprise) / P(revealing \| executed) | median **1.5×** |
+
+Surprises inspected before the first revealing one, over the 35 versions where
+a surprise was revealing:
+
+| triage order | median | revealing in the first 5 / 10 / 20 |
+|---|---|---|
+| time order | 26 | 1 / 6 / 16 |
+| random order of the log (expected) | 17 | — |
+| random executed input (expected) | 34 | — |
+| **oldest broken belief first** | **9** | **14 / 19 / 23** |
+| oldest first, only beliefs ≥ 100 runs old | 6.5 (32 versions) | — |
+
+Oldest-first beats time order on 26 versions and loses on 8 (sign test
+p = 0.003).
+
+**Reading.**
+- **The self-trained model does notice the bug when the fuzzer reaches it.**
+  It did so in 35 of the 38 versions where a revealing input was executed. The
+  3 misses (v7, v8, v30) executed only 1–4 such inputs.
+- **The size of the surprise log says nothing about whether there is a bug.**
+  The correct program produced *more* surprises (134) than the median faulty
+  one (122). Most surprises are the model learning normal behaviour, which is
+  why time order is worse than random: the earliest surprises refute beliefs
+  that are only a few runs old.
+- **The useful signal is the age of the broken belief.** An input that breaks
+  something that held for hundreds of runs is unusual. Ranking by that puts a
+  real failure in the first 10 surprises for 19 of 35 versions. For a
+  black-box target this is the practical form of "bug or intended?": the loop
+  cannot decide, but it can rank, and the ranking is about 2–4× cheaper to
+  triage than reading the log in order or sampling inputs.
+- **Enrichment is modest (1.5×).** Surprise inputs are kept and mutated, so
+  revealing inputs cluster after the first one. The ranking, not the log as a
+  whole, is what concentrates them.
+- **"How far it got"** barely varies on tcas: 127–141 edges and 3–4 distinct
+  outputs for every version, saturated well before 1,000 runs. This subject
+  cannot show expansion; a larger one is needed for that.
+- One trial per version. Results with more trials, or on another subject, may
+  shift the medians.
+
+## Reading (reference-based results above)
 
 - **Real, measured improvement in both directions, and it is the feedback that
   causes it.**
@@ -170,6 +242,9 @@ python3 scripts/fuzz/loop.py versions/v0.exe --seeds SEEDS --config loop --budge
 python3 scripts/fuzz/fault_eval.py --versions versions --universe universe --cache cache \
     --train train/loop_*.json --sets corpus,trusted --out score.json
 python3 scripts/fuzz/fault_hunt.py --versions versions --loop-result train/loop_0.json --budget 300 --out hunt.json
+# black-box self-training: the loop on each version alone, then score its surprise log
+python3 scripts/fuzz/loop.py versions/vN.exe --seeds SEEDS --config loop --budget 1000 --trials 1 --out bb/vN
+python3 scripts/fuzz/blackbox_eval.py --versions versions --runs bb --out bb/eval.json
 ```
 
 Seeds are `scripts/fuzz/tcas_seeds.jsonl`. The SIR copy used is
