@@ -135,3 +135,16 @@ def test_e2e_batch_mode_traces_every_input_into_one_file(prog):
     lst.write_text('["9","3"]\n["2","5"]\n["4","4"]\n')
     dt, _ = _trace(prog, "--model-libc", "--program-args-file", str(lst))
     assert len(_samples(dt, "..pick():::ENTER")) == 3
+
+
+def test_blackbox_triage_orders():
+    from blackbox_eval import evaluate, first_hit
+    assert first_hit([0, 2, 1], [False, True, False]) == 2 and first_hit([0], [False]) is None
+    d = {"surprises": [
+        {"exec": 3, "input": [1], "refuted": [["p", "x > 0", 2]]},       # young belief
+        {"exec": 5, "input": [2], "refuted": [["p", "y > 0", 4]]},
+        {"exec": 9, "input": [3], "refuted": [["p", "z > 0", 150], ["p", "w", 1]]}]}
+    r = evaluate(d, [False] * 8 + [True, False], [False, False, True], round_len=100)
+    assert r["triage_chrono"] == 2 and r["triage_age"] == 0 and r["triage_old"] == 0
+    assert r["old_surprises"] == 1 and r["detected"]
+    assert r["random_triage"] == 9 / 2                  # (n - r) / (r + 1)

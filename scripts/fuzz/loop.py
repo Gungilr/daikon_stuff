@@ -101,6 +101,8 @@ class Fuzzer:
         self.executed = []
         self.trusted = set()
         self.final_invs = []
+        self.birth = {}
+        self.surprises = []
         self.max_rounds = 99
 
     # ---------------------------------------------------------------- mutation
@@ -324,6 +326,10 @@ class Fuzzer:
         txt = runner.daikon(dt, os.path.join(self.work, "corpus"), spinfo=spinfo)
         self.invs, _ = I.load(txt)
         self.invs = [v for v in self.invs if "condition" not in v.ppt and ";" not in v.ppt]
+        for v in self.invs:
+            # when this belief was first held: its age at refutation says how
+            # surprising the refuting input is
+            self.birth.setdefault(v.key, self.execs)
         self.dead = set()
         self.daikon_s += time.time() - t
         self.rounds += 1
@@ -343,6 +349,12 @@ class Fuzzer:
                     [v for v in self.invs if v.key not in self.dead], rows)]
                 if bad:
                     keep = True
+                    # The SURPRISE LOG: an input that broke beliefs the model
+                    # held. Black box: a bug or intended behaviour - for triage.
+                    self.surprises.append({
+                        "exec": self.execs, "input": list(x),
+                        "refuted": [[v.ppt, v.text, self.execs - self.birth.get(v.key, self.execs)]
+                                    for v in bad]})
                     for v in bad:
                         self.dead.add(v.key)
                         self.found.add(v.key)
@@ -395,6 +407,7 @@ def main(argv=None):
                "edges": len(f.edges), "violations_found": len(f.found),
                "curve": f.curve, "corpus": f.corpus, "executed": f.executed,
                "trusted": sorted(f.trusted), "final_invariants": f.final_invs,
+               "surprises": f.surprises,
                "mapping": {v: f.map.field(v) for v in sorted(f.map.cand)
                            if f.map.field(v) is not None}}
         json.dump(res, open(os.path.join(a.out, f"{a.config}_{t}.json"), "w"))
