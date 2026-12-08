@@ -32,6 +32,13 @@ age of the broken belief, however, finds the failure after a median of **9**
 inspections, against 26 in time order and 34 for a random executed input. See
 "Black-box self-training" below.
 
+**On a bigger program (SIR `replace`, 563 lines, string input)** the picture
+is more modest. In 1,000 runs the fuzzer executed a revealing input in only
+**16 of 32** versions; the full 5,542-test SIR suite reveals 31. Where a
+revealing input was executed, a surprise caught it in **13 of 16**. Ranking by
+age did **not** beat time order (7 wins, 6 losses). The bottleneck on
+`replace` is reaching the fault, not noticing it. See "Black-box on `replace`".
+
 ## What was built
 
 **Tracer (flag-gated; all 498 existing tests pass unchanged without the flags):**
@@ -208,6 +215,92 @@ p = 0.003).
 - One trial per version. Results with more trials, or on another subject, may
   shift the medians.
 
+
+## Black-box on `replace`: a bigger program (2026-12-08)
+
+`replace` (SIR) is a pattern substitution tool of 563 lines: `replace PAT SUB < text`.
+It has 32 seeded-fault versions and a 5,542-test universe. Its input is strings on
+argv plus stdin, and its behaviour depends on a small pattern language: `[..]`, `[^..]`,
+`*`, `?`, `%`, `$` and the escape `@`.
+
+What had to be built first:
+- **Tracer.** It now models `fgets`, which reads the program's stdin from a file
+  (`--program-stdin`). It also models `isalnum` and `__ctype_b_loc`; the latter
+  serves a glibc-layout table, because `<ctype.h>` macros index it directly. It
+  also models `fputc`/`putchar`/`fwrite`/`fprintf`/`puts`/`fputs`, which capture
+  stdout. In emulation, 299 of 300 universe tests printed the same output as
+  native. The one exception hit the instruction cap, which is now 2M.
+- **Build.** `-std=c89`: under gnu89 the program's own `getline` clashes with glibc's
+  declaration.
+- **String fuzzer** (`StrFuzzer`). It mutates argv strings and stdin: insert,
+  delete, replace, duplicate, swap and splice, over an alphabet that includes the
+  pattern metacharacters. Invariant constants are inserted as characters. The
+  config is `covinv`: relearn every 100 runs, keep violating inputs, mutate guided
+  by invariants. It has no challenge phase, because that phase needs integer fields.
+- **Sequence invariants.** 84% of Daikon's beliefs on `replace` are about arrays,
+  such as `size(lin[])`, `pat[] elements >= 0` and `x in a[]`. The checker
+  originally skipped them, so the first run logged only 26 surprises per version.
+  The checker now compiles these forms (1,871 of 2,042 beliefs). It also drops
+  calls that never returned, as Daikon does: `main` exits rather than returning,
+  and checking its unmatched ENTER broke beliefs Daikon never formed. With both
+  fixes, no belief is violated on its own training data.
+
+Setup and scoring are as for tcas: 1,000 runs per version, the same 3 seeds and RNG,
+one trial each. `blackbox_eval.py` judges inputs on native stdout against v0, stable
+over 3 runs.
+
+| | result |
+|---|---|
+| SIR universe reveals the fault (native, any of 5,542 tests) | 31 / 32 (v32 never) |
+| fuzzer executed a revealing input | **16 / 32** |
+| **a surprise was a revealing input** | **13 / 16** reached (13 / 32 overall); all 13 by an old belief |
+| surprises per run | v0 (control) **165**; faulty versions 157–221, median 166.5 |
+| P(revealing \| surprise) / P(revealing \| executed) | median 1.5× |
+| edges at 1,000 runs | 328–375 (tcas: 127–141) |
+
+Surprises inspected before the first revealing one, over the 13 detected versions:
+
+| triage order | median | revealing in the first 5 / 10 / 20 |
+|---|---|---|
+| time order | 16 | 2 / 2 / 7 |
+| random order of the log (expected) | 42.5 | — |
+| **oldest broken belief first** | 18 | 2 / 4 / 7 |
+
+Oldest-first wins on 7 versions and loses on 6 (sign test p = 1.0). There is
+no ordering effect.
+
+**Reading.**
+- **Reach is the bottleneck.** Half the faults were never executed, though the
+  SIR suite reveals all but one, often in 2–5% of its tests. For example, v14,
+  v18, v24 and v31 sit in the `[^..]` (negated class) and `$` (end of line)
+  branches of `omatch`. Of 1,000 fuzzer inputs, **none** had a pattern containing
+  `[^` or ending in `$`, and 0.2% contained `?`. In the SIR suite those shares are
+  34%, 8% and 35%. Character-level mutation rarely writes a two-character
+  operator in the right place. Coverage was still climbing slowly at 1,000 runs
+  (318 edges at run 100, 355 at run 903). That is unlike tcas, which saturated
+  early.
+- **The oracle part works as on tcas.** When the fault was executed, a broken
+  belief flagged it in 13 of 16 versions. The 3 misses (v17, v21, v23) executed
+  1–5 revealing inputs. Every surprise that detected a fault broke a belief at
+  least 100 runs old.
+- **Age ranking did not carry over.** On `replace`, the oldest beliefs are often
+  coincidences between buffer contents and indices. In v8, all 30 top-ranked
+  surprises broke array beliefs, the oldest being `size(arg0[]) != arg3[arg1]`
+  in `putsub` and `g_0x405050 in arg1[]` in `change`. Any new text can break
+  them, so "old and broken" picks out new text as often as wrong behaviour. Time order (median 16) and age order (18) both beat a random
+  pass over the log (42.5).
+- **Identical runs mean identical logs.** Versions whose fault was never reached
+  (for example v2, v6, v7, v14) produced exactly v0's 165 surprises: same seeds,
+  same RNG, same behaviour. The log does not tell a correct program from an
+  unreached fault.
+- One trial per version. v28 and v30 behaved identically under the fuzzer,
+  although the SIR suite tells them apart (142 vs 284 revealing tests).
+
+Next step suggested by this run: give the fuzzer token-level operators for
+inputs made of a small language. These would insert `[^x]`, `x*`, `%` and `$` as
+units, learned from the corpus rather than hand-written per subject. Then
+re-measure reach.
+
 ## Reading (reference-based results above)
 
 - **Real, measured improvement in both directions, and it is the feedback that
@@ -227,12 +320,12 @@ p = 0.003).
 
 ## Limits
 
-- **One subject.** `tcas` is small and saturates coverage in under 100 runs, so
-  the coverage benefit of guidance cannot show here. The next subjects
-  (`replace`, `print_tokens`, `tot_info`) need stdin/file input modelled in
-  `--model-libc`.
+- **Two subjects.** `tcas` is small and saturates coverage in under 100 runs.
+  `replace` does not saturate, but only the black-box experiment was run on it.
+  The tcas black-box numbers predate the sequence-invariant checker and were not
+  re-run with it.
 - **The fault versions are SIR's seeded faults**, not real bugs.
-- **Integer `argv` only.** The mutation operators assume integer fields.
+- **Mutation is character-level for strings** and field-level for integers. Neither knows the input language.
 
 ## Reproduce
 
@@ -245,6 +338,10 @@ python3 scripts/fuzz/fault_hunt.py --versions versions --loop-result train/loop_
 # black-box self-training: the loop on each version alone, then score its surprise log
 python3 scripts/fuzz/loop.py versions/vN.exe --seeds SEEDS --config loop --budget 1000 --trials 1 --out bb/vN
 python3 scripts/fuzz/blackbox_eval.py --versions versions --runs bb --out bb/eval.json
+# replace: string inputs (argv + stdin), c89 build
+gcc -gdwarf-3 -fno-stack-protector -fcommon -std=c89 -no-pie -w -o rversions/vN.exe replace.c
+python3 scripts/fuzz/loop.py rversions/vN.exe --seeds scripts/fuzz/replace_seeds.jsonl --config covinv --budget 1000 --trials 1 --out rbb/vN
+python3 scripts/fuzz/blackbox_eval.py --versions rversions --runs rbb --config covinv --out rbb/eval.json
 ```
 
 Seeds are `scripts/fuzz/tcas_seeds.jsonl`. The SIR copy used is
