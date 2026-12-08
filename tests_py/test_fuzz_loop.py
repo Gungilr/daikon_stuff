@@ -34,10 +34,34 @@ def test_compile_relations_orig_and_linear():
 
 
 def test_unknown_forms_and_missing_variables_are_not_guessed():
-    assert I.compile_inv("p", "a[] elements == 0") is None
+    assert I.compile_inv("p", "x has only one value") is None   # a cross-sample claim
+    assert I.compile_inv("p", "a[i] == orig(a[post(i)])") is None
     assert I.compile_inv("p", "x == 1 (mod 2)") is None
-    assert I.compile_inv("p", "(a[] elements == 0)  ==>  (y == 2)") is None   # one side unsupported
+    assert I.compile_inv("p", "(x == 1 (mod 2))  ==>  (y == 2)") is None   # one side unsupported
     assert I.compile_inv("p", "x == y").holds({"x": 1}) is None
+
+
+def test_sequence_forms():
+    r = {"a[..]": (5, 0, 7), "i": 2, "orig(a[..])": (5, 0, 7), "s[..].off0": (3, 4), "x": 4,
+         "n[..]": (1, None)}
+    ok = {"size(a[]) == 3": True, "size(a[])-1 != a[i]": True, "a[i] == 7": True,
+          "i < a[0]": True, "a[] == orig(a[])": True, "s[].off0 elements >= 3": True,
+          "s[].off0 elements > x": False, "x in s[].off0": True, "a[] elements != null": False,
+          "s[].off0 sorted by <": True, "a[9] == 1": None, "n[] elements >= 0": None}
+    for text, want in ok.items():
+        inv = I.compile_inv("p", text)
+        assert inv is not None and inv.holds(r) is want, text
+
+
+def test_unreturned_calls_are_not_checked(tmp_path):
+    # Daikon learns from completed calls only, so the checker must skip an
+    # ENTER whose call never returned (e.g. the program called exit()).
+    dt = tmp_path / "t.dtrace"
+    dt.write_text("..f():::ENTER\nthis_invocation_nonce\n1\nx\n1\n1\n\n"
+                  "..f():::ENTER\nthis_invocation_nonce\n2\nx\n9\n1\n\n"
+                  "..f():::EXIT0\nthis_invocation_nonce\n1\nx\n1\n1\n\n")
+    rows = I.rows_by_ppt(str(dt))
+    assert [r["x"] for r in rows["..f():::ENTER"]] == [1]
 
 
 def test_conditional_invariants():

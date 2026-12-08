@@ -474,7 +474,19 @@ def drop_orig(inv, unchanged):
 
 # --- oracle validation -----------------------------------------------------
 
-def parse_dtrace(path):
+def _parse_array(val):
+    """A dtrace array value "[1 2 3]" -> (1, 2, 3); a null element -> None."""
+    inner = val.strip()[1:-1].split()
+    out = []
+    for t in inner:
+        try:
+            out.append(int(t, 0) if t.startswith("0x") else int(t))
+        except ValueError:
+            out.append(None)
+    return tuple(out)
+
+
+def parse_dtrace(path, arrays=False, matched_only=False):
     """{ppt: [{var: value}]} with orig(v) resolved through the nonce.
 
     Used to check the ORACLE against its own data. Kvasir sets `flags
@@ -503,7 +515,8 @@ def parse_dtrace(path):
             try:
                 cur[line] = int(val)
             except ValueError:
-                pass
+                if arrays and val.startswith("[") and val.endswith("]"):
+                    cur[line] = _parse_array(val)
             i += 3 if (i + 2 < len(lines) and lines[i + 2] in ("0", "1", "2")) else 2
             continue
         i += 1
@@ -514,11 +527,20 @@ def parse_dtrace(path):
         if p.endswith(":::ENTER"):
             for nc, vals in lst:
                 entries[(p[:-len(":::ENTER")], nc)] = vals
+    exited = set()
+    if matched_only:
+        # Daikon learns from completed calls only: an ENTER whose call never
+        # returned (exit(), abort, a cut-off run) is not evidence it used
+        for p, lst in samples.items():
+            if ":::EXIT" in p:
+                exited.update((p.split(":::")[0], nc) for nc, _ in lst)
     out = {}
     for p, lst in samples.items():
         base = p.split(":::")[0]
         rows = []
         for nc, vals in lst:
+            if matched_only and p.endswith(":::ENTER") and (base, nc) not in exited:
+                continue
             merged = dict(vals)
             for k, v in entries.get((base, nc), {}).items():
                 merged[f"orig({k})"] = v
