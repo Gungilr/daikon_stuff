@@ -11,20 +11,35 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 from tracer import cli  # noqa: E402
 
-TRACER_FLAGS = ["--start-func", "main", "--tier", "10", "--model-libc"]
+TRACER_FLAGS = ["--start-func", "main", "--tier", "10", "--model-libc", "--max-insns", "2000000"]
 
 
-def trace_one(binary, argv, workdir, tag="cur"):
-    """Trace one input. Returns (edges: set, dtrace path, exit code or None)."""
+def split_input(x):
+    """An input is a list of argv[1..] values, or {"argv": [...], "stdin": "..."}."""
+    if isinstance(x, dict):
+        return [str(a) for a in x.get("argv", [])], x.get("stdin", "")
+    return [str(a) for a in x], None
+
+
+def trace_one(binary, argv, workdir, tag="cur", with_stdout=False):
+    """Trace one input. Returns (edges: set, dtrace path, exit code or None)
+    (+ the program's stdout as modelled, when `with_stdout`)."""
     dt = os.path.join(workdir, f"{tag}.dtrace")
     cov = os.path.join(workdir, f"{tag}.cov")
     args = [binary, "-o", dt, *TRACER_FLAGS, "--coverage-out", cov, "--quiet"]
+    argv, stdin = split_input(argv)
     for a in argv:
-        args += ["--program-arg", str(a)]
+        args.append("--program-arg=" + a)        # "=": a value like "-?" is not a flag
+    if stdin is not None:
+        sp = os.path.join(workdir, f"{tag}.stdin")
+        with open(sp, "w", encoding="latin-1") as fh:
+            fh.write(stdin)
+        args += ["--program-stdin", sp]
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         cli.main(args)
     d = json.load(open(cov))
-    return {tuple(e) for e in d["edges"]}, dt, d.get("exit")
+    r = ({tuple(e) for e in d["edges"]}, dt, d.get("exit"))
+    return (*r, d.get("stdout", "")) if with_stdout else r
 
 
 def trace_batch(binary, inputs, workdir, tag="batch"):
@@ -32,7 +47,7 @@ def trace_batch(binary, inputs, workdir, tag="batch"):
     lst = os.path.join(workdir, f"{tag}.jsonl")
     with open(lst, "w") as fh:
         for a in inputs:
-            fh.write(json.dumps([str(x) for x in a]) + "\n")
+            fh.write(json.dumps(a if isinstance(a, dict) else [str(x) for x in a]) + "\n")
     dt = os.path.join(workdir, f"{tag}.dtrace")
     args = [binary, "-o", dt, *TRACER_FLAGS, "--program-args-file", lst, "--quiet"]
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):

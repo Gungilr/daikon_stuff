@@ -148,3 +148,55 @@ def test_blackbox_triage_orders():
     assert r["triage_chrono"] == 2 and r["triage_age"] == 0 and r["triage_old"] == 0
     assert r["old_surprises"] == 1 and r["detected"]
     assert r["random_triage"] == 9 / 2                  # (n - r) / (r + 1)
+
+
+SRC_STDIN = r"""
+#include <stdio.h>
+#include <ctype.h>
+int count(char *s) { int n = 0; while (*s) { if (isalnum(*s)) n++; s++; } return n; }
+int main(int argc, char **argv) {
+    char buf[16];
+    int total = 0;
+    while (fgets(buf, sizeof buf, stdin)) { total += count(buf); fputc(buf[0], stdout); }
+    fprintf(stdout, "|%d %s|\n", total, argc > 1 ? argv[1] : "-");
+    return 0;
+}
+"""
+
+
+@pytest.fixture(scope="module")
+def prog_stdin(tmp_path_factory):
+    pytest.importorskip("unicorn")
+    gcc = shutil.which("gcc")
+    if not gcc:
+        pytest.skip("gcc not available")
+    d = tmp_path_factory.mktemp("fs")
+    (d / "p.c").write_text(SRC_STDIN)
+    subprocess.run([gcc, "-O0", "-std=c89", "-no-pie", "-fno-stack-protector", "-w",
+                    "-o", str(d / "p.exe"), str(d / "p.c")], check=True)
+    return d
+
+
+def test_e2e_stdin_fgets_isalnum_and_stdout_match_native(prog_stdin, tmp_path):
+    import runner
+    exe = str(prog_stdin / "p.exe")
+    # the second line is longer than the 16-byte buffer: fgets splits it
+    x = {"argv": ["-?"], "stdin": "a b!\nxyz0123456789abcdef\n%%\n"}
+    native = subprocess.run([exe, *x["argv"]], input=x["stdin"].encode(),
+                            capture_output=True).stdout.decode()
+    _e, dt, ex, out = runner.trace_one(exe, x, str(tmp_path), with_stdout=True)
+    assert out == native and ex is None
+    assert "|21 -?|" in out                      # 2 + 19 alphanumerics; "-?" is not a flag
+
+
+def test_string_havoc_stays_within_limits():
+    import random
+    from loop import StrFuzzer
+    f = StrFuzzer("x", [{"argv": ["ab", "c"], "stdin": "line\n"}], "covinv",
+                  random.Random(3), "/tmp")
+    for _ in range(500):
+        y = f.havoc(f.rng.choice(f.corpus))
+        assert len(y["argv"]) <= f.MAX_ARGC and len(y["stdin"]) <= f.MAX_STDIN
+        assert all(len(a) <= f.MAX_ARG for a in y["argv"])
+        f.corpus.append(y)
+    assert len({json.dumps(c) for c in f.corpus}) > 400

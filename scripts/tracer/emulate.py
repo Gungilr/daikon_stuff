@@ -254,6 +254,9 @@ class Tracer:
         # non-null values that were not C strings, and the effect decided at
         # finalize (None = abstain).
         self.libc_stubs = {}            # --model-libc: PLT address -> name
+        self._stdin_data = b""          # --program-stdin
+        self._stdin_pos = 0
+        self._stdout = bytearray()
         self._program_exit = None
         self._cov_edges = set()         # --coverage-out
         self._cov_prev = 0
@@ -426,12 +429,34 @@ class Tracer:
         self.mu.reg_write(UC_X86_REG_RDI, n)
         self.mu.reg_write(UC_X86_REG_RSI, ptrs)
         self.mu.reg_write(UC_X86_REG_RDX, envp)
+        # the run's standard input, consumed by the modelled fgets
+        self._stdin_pos = 0
+        self._stdout = bytearray()
 
     # --model-libc: input-consuming functions computed from emulated memory,
     # instead of skipped with RAX = 0 ("empty, equal, zero"), which steers the
     # program down paths it would not take. Everything else is still skipped.
     LIBC_MODELLED = ("atoi", "atol", "atoll", "strtol", "strtoll", "strtoul", "strtoull",
-                     "strlen", "exit", "_exit", "abort")
+                     "strlen", "exit", "_exit", "abort", "fgets", "isalnum", "fputc",
+                     "putchar", "fwrite", "fprintf", "puts", "fputs", "__ctype_b_loc")
+    CTYPE_BASE = 0x7E0000000000
+
+    @staticmethod
+    def _ctype_table():
+        """glibc's C-locale class table (little-endian bit layout), for
+        index -128..255 as 384 uint16."""
+        out = bytearray()
+        for i in range(-128, 256):
+            c, m = i & 0xFF if i >= 0 else -1, 0
+            if 0 <= c < 128:
+                ch = chr(c)
+                m |= 0x100 * ch.isupper() | 0x200 * ch.islower() | 0x400 * ch.isalpha()
+                m |= 0x800 * ch.isdigit() | 0x1000 * (ch in "0123456789abcdefABCDEF")
+                m |= 0x2000 * (ch in " \t\n\v\f\r") | 0x4000 * (32 <= c < 127)
+                m |= 0x8000 * (33 <= c < 127) | 0x1 * (ch in " \t") | 0x2 * (c < 32 or c == 127)
+                m |= 0x4 * (33 <= c < 127 and not ch.isalnum()) | 0x8 * ch.isalnum()
+            out += m.to_bytes(2, "little")
+        return bytes(out)
 
     def _c_string(self, addr, limit=4096):
         raw = self._read_cstring_bytes(addr) if addr else None
@@ -477,6 +502,47 @@ class Tracer:
         if name == "strlen":
             s = self._c_string(rdi)
             result = len(s) if s is not None else 0
+        elif name == "fgets":
+            # fgets(buf, n, stream): every stream is the run's stdin
+            n = uc.reg_read(UC_X86_REG_RSI) & 0xFFFFFFFF
+            data, pos = self._stdin_data, self._stdin_pos
+            if pos >= len(data) or n < 1:
+                result = 0
+            else:
+                end = data.find(b"\n", pos, pos + n - 1)
+                end = pos + n - 1 if end < 0 else end + 1
+                chunk = data[pos:min(end, len(data))]
+                self._stdin_pos = pos + len(chunk)
+                uc.mem_write(rdi, chunk + b"\0")
+                result = rdi
+        elif name == "__ctype_b_loc":
+            # isalnum() etc. as macros: a pointer to a pointer to the table
+            base = self.CTYPE_BASE
+            try:
+                uc.mem_read(base, 8)
+            except UcError:
+                uc.mem_map(base, 0x1000)
+                uc.mem_write(base + 0x100, self._ctype_table())
+                uc.mem_write(base, (base + 0x100 + 128 * 2).to_bytes(8, "little"))
+            result = base
+        elif name == "isalnum":
+            c = rdi & 0xFFFFFFFF
+            result = 8 if c < 128 and chr(c).isalnum() else 0     # glibc's _ISalnum, C locale
+        elif name in ("fputc", "putchar"):
+            # the program's visible output: observable from outside the box.
+            # Every stream counts as stdout (stdout/stderr are not told apart).
+            self._stdout.append(rdi & 0xFF)
+            result = rdi & 0xFF
+        elif name == "fwrite":
+            n = uc.reg_read(UC_X86_REG_RSI) * uc.reg_read(UC_X86_REG_RDX)
+            if 0 < n <= 1 << 16:
+                self._stdout += bytes(uc.mem_read(rdi, n))
+            result = uc.reg_read(UC_X86_REG_RDX)
+        elif name in ("puts", "fputs"):
+            self._stdout += (self._c_string(rdi) or b"") + (b"\n" if name == "puts" else b"")
+            result = 1
+        elif name == "fprintf":
+            result = self._fprintf(uc)
         else:
             s = self._c_string(rdi) or b""
             base = 10
@@ -492,6 +558,36 @@ class Tracer:
             result = v
         uc.reg_write(UC_X86_REG_RAX, result & 0xFFFFFFFFFFFFFFFF)
         uc.reg_write(UC_X86_REG_RIP, address + size)
+
+    def _fprintf(self, uc):
+        """fprintf(stream, fmt, ...): %d %i %u %s %c %% only (others are copied
+        verbatim); integer varargs from RDX, RCX, R8, R9."""
+        fmt = self._c_string(uc.reg_read(UC_X86_REG_RSI)) or b""
+        regs = [UC_X86_REG_RDX, UC_X86_REG_RCX, UC_X86_REG_R8, UC_X86_REG_R9]
+        out, i = bytearray(), 0
+        while i < len(fmt):
+            c = fmt[i:i + 1]
+            if c == b"%" and i + 1 < len(fmt):
+                k = fmt[i + 1:i + 2]
+                if k in b"diucs%" and k:
+                    if k == b"%":
+                        out += b"%"
+                    elif regs:
+                        v = uc.reg_read(regs.pop(0))
+                        if k in (b"d", b"i"):
+                            out += str(((v & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000).encode()
+                        elif k == b"u":
+                            out += str(v & 0xFFFFFFFF).encode()
+                        elif k == b"c":
+                            out.append(v & 0xFF)
+                        else:
+                            out += self._c_string(v) or b"(null)"
+                    i += 2
+                    continue
+            out += c
+            i += 1
+        self._stdout += out
+        return len(out)
 
     def _hook_block_coverage(self, uc, address, size, user_data):
         """--coverage-out: edges between basic blocks of the binary's own code."""
@@ -2859,6 +2955,11 @@ class Tracer:
                 inputs = [json.loads(l) for l in fh if l.strip()]
         runs = [(argv, layout) for argv in inputs for layout in range(self.args.layouts)]
         for argv, layout in runs:
+            stdin_path = getattr(self.args, "program_stdin", None)
+            self._stdin_data = open(stdin_path, "rb").read() if stdin_path else b""
+            if isinstance(argv, dict):
+                self._stdin_data = argv.get("stdin", "").encode("latin-1", "replace")
+                argv = argv.get("argv", [])
             if argv is not None:
                 self.args.program_arg = [str(a) for a in argv]
             self._layout_index = layout
@@ -2909,6 +3010,7 @@ class Tracer:
             with open(self.args.coverage_out, "w") as fh:
                 json.dump({"edges": sorted([a, b] for a, b in self._cov_edges),
                            "exit": self._program_exit,
+                           "stdout": self._stdout.decode("latin-1"),
                            "instructions": self.insn_count}, fh)
         if self.json_f is not None:
             self.json_f.close()

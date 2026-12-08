@@ -82,6 +82,12 @@ class Mapping:
         return None
 
 
+def copy_input(x):
+    if isinstance(x, dict):
+        return {"argv": list(x.get("argv", [])), "stdin": x.get("stdin", "")}
+    return list(x)
+
+
 class Fuzzer:
     def __init__(self, binary, seeds, config, rng, workdir, round_every=100):
         self.binary, self.config, self.rng, self.work = binary, config, rng, workdir
@@ -268,7 +274,7 @@ class Fuzzer:
             x = self.rng.choice(cands) if cands else self.havoc(self.rng.choice(self.corpus))
             edges, dt, _ = runner.trace_one(self.binary, x, self.work)
             self.execs += 1
-            self.executed.append(list(x))
+            self.executed.append(copy_input(x))
             self.edges |= edges
             rows = I.rows_by_ppt(dt)
             val.append(rows)
@@ -337,13 +343,14 @@ class Fuzzer:
     def run_one(self, x):
         edges, dt, _exit = runner.trace_one(self.binary, x, self.work)
         self.execs += 1
-        self.executed.append(list(x))
+        self.executed.append(copy_input(x))
         new_edges = edges - self.edges
         self.edges |= edges
         keep = bool(new_edges)
         if self.config in ("covinv", "loop", "loopcond"):
             rows = I.rows_by_ppt(dt)
-            self.map.observe(x, rows)
+            if not isinstance(x, dict):
+                self.map.observe(x, rows)
             if self.invs:
                 bad = [v for v in I.violations(
                     [v for v in self.invs if v.key not in self.dead], rows)]
@@ -352,7 +359,7 @@ class Fuzzer:
                     # The SURPRISE LOG: an input that broke beliefs the model
                     # held. Black box: a bug or intended behaviour - for triage.
                     self.surprises.append({
-                        "exec": self.execs, "input": list(x),
+                        "exec": self.execs, "input": copy_input(x),
                         "refuted": [[v.ppt, v.text, self.execs - self.birth.get(v.key, self.execs)]
                                     for v in bad]})
                     for v in bad:
@@ -382,6 +389,96 @@ class Fuzzer:
             self.challenge_validate(budget)
 
 
+# Characters a text/pattern program is likely to treat specially, plus plain ones.
+ALPHABET = list("abcxyzABC019 \t\n") + list("?*%$[]^!-@&.\\/+()")
+
+
+class StrFuzzer(Fuzzer):
+    """The loop for inputs {"argv": [str...], "stdin": str}: byte-level havoc
+    over the argument strings and stdin. There is no integer field map, so
+    challenge inputs do not apply (use config covinv); invariant guidance
+    inserts the characters of invariant constants."""
+
+    MAX_ARG, MAX_STDIN, MAX_ARGC = 30, 200, 3
+
+    def __init__(self, binary, seeds, config, rng, workdir, round_every=100):
+        self.binary, self.config, self.rng, self.work = binary, config, rng, workdir
+        self.seeds = [copy_input(s) for s in seeds]
+        self.n = 0
+        self.corpus = [copy_input(s) for s in self.seeds]
+        self.edges = set()
+        self.round_every = round_every
+        self.invs, self.dead, self.found = [], set(), set()
+        self.map = Mapping(0)
+        self.daikon_s, self.rounds, self.execs = 0.0, 0, 0
+        self.curve, self.executed, self.final_invs, self.surprises = [], [], [], []
+        self.trusted, self.birth = set(), {}
+        self.max_rounds = 99
+        self.extra_chars = []
+
+    def _mut_str(self, t, limit, pool):
+        r = self.rng
+        t = list(t)
+        op = r.randrange(6)
+        if op == 0 or not t:                                   # insert
+            t.insert(r.randint(0, len(t)), r.choice(pool))
+        elif op == 1:                                          # delete a run
+            i = r.randrange(len(t))
+            del t[i:i + r.randint(1, 3)]
+        elif op == 2:                                          # replace
+            t[r.randrange(len(t))] = r.choice(pool)
+        elif op == 3:                                          # duplicate a slice
+            i = r.randrange(len(t))
+            j = min(len(t), i + r.randint(1, 4))
+            t[j:j] = t[i:j]
+        elif op == 4:                                          # swap neighbours
+            i = r.randrange(len(t))
+            if i + 1 < len(t):
+                t[i], t[i + 1] = t[i + 1], t[i]
+        else:                                                  # splice from the corpus
+            other = r.choice(self.corpus)
+            src = r.choice(other["argv"] + [other["stdin"]]) or "a"
+            i = r.randrange(len(src))
+            t[r.randint(0, len(t)):0] = list(src[i:i + r.randint(1, 5)])
+        return "".join(t)[:limit]
+
+    def havoc(self, x):
+        x = copy_input(x)
+        pool = ALPHABET + self.extra_chars
+        for _ in range(self.rng.randint(1, 3)):
+            k = self.rng.randrange(len(x["argv"]) + 2)
+            if k < len(x["argv"]):
+                x["argv"][k] = self._mut_str(x["argv"][k], self.MAX_ARG, pool)
+            elif k == len(x["argv"]):
+                x["stdin"] = self._mut_str(x["stdin"], self.MAX_STDIN, pool)
+            elif self.rng.random() < 0.5 and x["argv"]:
+                x["argv"].pop(self.rng.randrange(len(x["argv"])))
+            elif len(x["argv"]) < self.MAX_ARGC:
+                x["argv"].append(self.rng.choice(pool))
+        return x
+
+    def inv_guided(self, x):
+        """Insert a character that a live invariant names as a constant (or a
+        neighbour of it), e.g. `c == 37` -> '%' or '&'."""
+        consts = [c + d for v in self.invs if v.key not in self.dead
+                  and v.kind in ("const", "oneof") for c in v.consts
+                  for d in (-1, 0, 1) if isinstance(c, int) and 9 <= c + d < 127]
+        if not consts:
+            return None
+        ch = chr(self.rng.choice(consts))
+        self.extra_chars = (self.extra_chars + [ch])[-50:]
+        x = copy_input(x)
+        k = self.rng.randrange(len(x["argv"]) + 1)
+        if k < len(x["argv"]):
+            x["argv"][k] = self._mut_str(x["argv"][k], self.MAX_ARG, [ch])
+        else:
+            x["stdin"] = self._mut_str(x["stdin"], self.MAX_STDIN, [ch])
+        return x
+
+    def challenges(self, inv, x):
+        return []
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("binary")
@@ -398,7 +495,8 @@ def main(argv=None):
     os.makedirs(a.out, exist_ok=True)
     for t in range(a.first_trial, a.first_trial + a.trials):
         with tempfile.TemporaryDirectory() as work:
-            f = Fuzzer(a.binary, seeds, a.config, random.Random(1000 + t), work, a.round)
+            cls = StrFuzzer if isinstance(seeds[0], dict) else Fuzzer
+            f = cls(a.binary, seeds, a.config, random.Random(1000 + t), work, a.round)
             t0 = time.time()
             f.run(a.budget)
             dur = time.time() - t0

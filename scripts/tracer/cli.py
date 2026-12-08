@@ -226,10 +226,14 @@ def build_parser():
                           "argv[0] is the binary's name. Default: argc=1, unwritten argv.")
     emu.add_argument("--program-args-file", metavar="PATH",
                      help="Trace MANY inputs into one dtrace: a JSON list of argv[1..] "
-                          "strings per line. One evidence pool, one schema.")
+                          "strings per line, or {\"argv\": [...], \"stdin\": \"...\"}. "
+                          "One evidence pool, one schema.")
+    emu.add_argument("--program-stdin", metavar="PATH",
+                     help="With --model-libc: the program's standard input, read by fgets.")
     emu.add_argument("--model-libc", action="store_true",
-                     help="Compute atoi/atol/strtol*/strlen from emulated memory and stop "
-                          "at exit/_exit/abort, instead of skipping them with RAX=0.")
+                     help="Compute atoi/atol/strtol*/strlen/isalnum from emulated memory, "
+                          "read fgets from the program's stdin, record fputc/putchar output, "
+                          "and stop at exit/_exit/abort, instead of skipping them with RAX=0.")
     emu.add_argument("--coverage-out", metavar="PATH",
                      help="Write the basic-block edges executed in the binary's own code "
                           "(JSON), for coverage-guided fuzzing.")

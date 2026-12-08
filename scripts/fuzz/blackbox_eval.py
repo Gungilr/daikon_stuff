@@ -23,7 +23,8 @@ log size is the pure triage noise.
 
 Usage:
     python3 scripts/fuzz/blackbox_eval.py --versions DIR --runs DIR --out OUT.json
-(--runs DIR holds vN/loop_0.json per version.)
+(--runs DIR holds vN/<config>_0.json per version; inputs are argv lists or
+{"argv", "stdin"} objects.)
 """
 import argparse
 import json
@@ -36,6 +37,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fault_eval as FE  # noqa: E402
+import runner  # noqa: E402
 
 
 REPEATS = 3
@@ -46,7 +48,9 @@ def _native(job):
     bounds for some inputs (undefined behaviour), so its output can depend on
     the memory layout of the run. Such inputs never count as revealing."""
     exe, x = job
-    outs = {subprocess.run([exe, *map(str, x)], capture_output=True, text=True,
+    argv, stdin = runner.split_input(x)
+    data = stdin.encode("latin-1") if stdin is not None else None
+    outs = {subprocess.run([exe, *argv], input=data, capture_output=True,
                            timeout=10).stdout for _ in range(REPEATS)}
     return outs.pop() if len(outs) == 1 else None
 
@@ -97,6 +101,7 @@ def main(argv=None):
     p.add_argument("--versions", required=True)
     p.add_argument("--runs", required=True)
     p.add_argument("--round", type=int, default=100)
+    p.add_argument("--config", default="loop", help="result file <config>_0.json")
     p.add_argument("--procs", type=int, default=4)
     p.add_argument("--out", required=True)
     a = p.parse_args(argv)
@@ -104,7 +109,7 @@ def main(argv=None):
     res = {}
     with mp.Pool(a.procs) as pool:
         for v in FE.version_names(a.versions):
-            f = os.path.join(a.runs, v, "loop_0.json")
+            f = os.path.join(a.runs, v, f"{a.config}_0.json")
             if not os.path.exists(f):
                 continue
             d = json.load(open(f))

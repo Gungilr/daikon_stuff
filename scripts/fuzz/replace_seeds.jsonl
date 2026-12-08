@@ -1,0 +1,3 @@
+{"argv": ["ab", "xy"], "stdin": "cab\nabab\n"}
+{"argv": ["[a-c]*", "&&"], "stdin": "aaa bbb\nccc\n"}
+{"argv": ["%x", "@t"], "stdin": "x1\nyx\n"}
