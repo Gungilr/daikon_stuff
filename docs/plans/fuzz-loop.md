@@ -38,6 +38,10 @@ is more modest. In 1,000 runs the fuzzer executed a revealing input in only
 revealing input was executed, a surprise caught it in **13 of 16**. Ranking by
 age did **not** beat time order (7 wins, 6 losses). The bottleneck on
 `replace` is reaching the fault, not noticing it. See "Black-box on `replace`".
+Adding Redqueen-style input-to-state mutation raised coverage in 31 of 32
+versions. It reached the four faults behind `[^` and `$`, but net reach went
+only from 16 to 20 and detection from 13 to 15. That is one trial, not yet
+distinguishable from noise.
 
 ## What was built
 
@@ -301,6 +305,52 @@ inputs made of a small language. These would insert `[^x]`, `x*`, `%` and `$` as
 units, learned from the corpus rather than hand-written per subject. Then
 re-measure reach.
 
+
+### Input-to-state mutation on `replace` (2026-12-09)
+
+This follows from the reach problem above. It is Redqueen-style input-to-state
+mutation (AFL++ calls it CmpLog), chosen because it is generic and needs only
+the binary:
+- **Tracer** (`--cmplog`): records both operand values of every `cmp` in the
+  binary's own code.
+- **Fuzzer** (`--i2s`): when an input is kept, wherever a compared operand
+  equals bytes of that input, writes the other operand there. That gives one
+  candidate per (comparison, position). Comparison sites tried least often go
+  first, at most 8 per kept input. A 0 written into an argument ends it. Half
+  of the runs are taken from this queue while it is non-empty, and every
+  candidate counts against the same 1,000-run budget.
+- On the pattern `[a` it logs `'a'` vs `'^'` at the negated-class check and
+  proposes `[^`.
+
+Same seeds, budget and scoring as above; one trial per version. Baseline is
+the `covinv` run above.
+
+| | baseline | input-to-state |
+|---|---|---|
+| edges at 1,000 runs (median) | 352 | **370** (higher in 31 / 32 versions) |
+| patterns with `[^` / ending in `$` / with `?` (v0, of 1,000) | 0 / 0 / ~2 | 42 / 45 / 113 |
+| fuzzer executed a revealing input | 16 / 32 | **20 / 32** (gained v1, v14, v18, v22, v24, v26, v31; lost v12, v20, v21) |
+| a surprise was a revealing input | 13 / 32 | **15 / 32** (gained 7, lost 5: v8, v9, v11, v12, v20) |
+| surprises on v0 (control) | 165 | 218 |
+| triage, oldest-first vs time order | 7 wins / 6 losses | 6 / 8 (p = 0.79) |
+
+**Reading.**
+- **It does what it was built for.** It builds the two-character operators and
+  the end-of-pattern `$`, and coverage rises in every version but one. It
+  reached exactly the faults in the `[^..]` and `$` branches of `omatch` that
+  the baseline never executed: v14, v18, v24 and v31. All four were then flagged
+  by a surprise.
+- **The net gain is modest, and one trial cannot separate it from noise.** Reach
+  is up 4 (7 gained against 3 lost; sign test p = 0.34) and detection up 2. The
+  losses look like trajectory variance: a different run, plus half the budget
+  going to input-to-state, leaves less havoc elsewhere. In v12 the baseline ran
+  38 revealing inputs and this run none. More trials of both configurations are
+  needed before calling the gain real.
+- **Triage is unchanged.** Neither order wins. Old beliefs still mostly concern
+  buffer contents, as above.
+- **A longer log is again not a fault signal.** The control's log grew with
+  coverage (165 → 218).
+
 ## Reading (reference-based results above)
 
 - **Real, measured improvement in both directions, and it is the feedback that
@@ -342,6 +392,9 @@ python3 scripts/fuzz/blackbox_eval.py --versions versions --runs bb --out bb/eva
 gcc -gdwarf-3 -fno-stack-protector -fcommon -std=c89 -no-pie -w -o rversions/vN.exe replace.c
 python3 scripts/fuzz/loop.py rversions/vN.exe --seeds scripts/fuzz/replace_seeds.jsonl --config covinv --budget 1000 --trials 1 --out rbb/vN
 python3 scripts/fuzz/blackbox_eval.py --versions rversions --runs rbb --config covinv --out rbb/eval.json
+# + input-to-state mutation
+python3 scripts/fuzz/loop.py rversions/vN.exe --seeds scripts/fuzz/replace_seeds.jsonl --config covinv --i2s --budget 1000 --trials 1 --out ri2s/vN
+python3 scripts/fuzz/blackbox_eval.py --versions rversions --runs ri2s --config covinv-i2s --out ri2s/eval.json
 ```
 
 Seeds are `scripts/fuzz/tcas_seeds.jsonl`. The SIR copy used is
