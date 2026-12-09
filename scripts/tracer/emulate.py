@@ -25,7 +25,8 @@ try:
         UC_HOOK_MEM_READ_UNMAPPED, UC_HOOK_MEM_WRITE_UNMAPPED,
         UC_HOOK_MEM_FETCH_UNMAPPED, UC_MEM_WRITE,
     )
-    from capstone.x86 import X86_OP_MEM, X86_OP_REG, X86_REG_RBP
+    from capstone.x86 import X86_OP_MEM, X86_OP_REG, X86_OP_IMM, X86_REG_RBP, X86_REG_RIP
+    from unicorn import x86_const as _ucx
     from unicorn.x86_const import (
         UC_X86_REG_RAX, UC_X86_REG_RBX, UC_X86_REG_RCX, UC_X86_REG_RDX,
         UC_X86_REG_RSI, UC_X86_REG_RDI, UC_X86_REG_RBP, UC_X86_REG_RSP,
@@ -261,6 +262,9 @@ class Tracer:
         self._cov_edges = set()         # --coverage-out
         self._cov_prev = 0
         self._cov_lo = self._cov_hi = 0
+        self._cmplog_on = False
+        self._cmps = {}                 # --cmplog: (pc, a, b) -> operand size
+        self._cs_detail = None
         self._hints = {}
         self._hint_globals = {}         # global address -> [candidate layouts]
         self._hint_observed_only = False
@@ -588,6 +592,50 @@ class Tracer:
             i += 1
         self._stdout += out
         return len(out)
+
+    CMPLOG_MAX = 20000
+
+    def _log_cmp(self, uc, address, code):
+        """--cmplog: the operand values of a `cmp` in the binary's own code, for
+        input-to-state mutation (Redqueen): an operand equal to some input
+        bytes says what to write there to take the other branch."""
+        if len(self._cmps) >= self.CMPLOG_MAX:
+            return
+        if self._cs_detail is None:
+            self._cs_detail = Cs(CS_ARCH_X86, self.cs.mode)
+            self._cs_detail.detail = True
+        try:
+            insn = next(self._cs_detail.disasm(code, address, 1))
+            ops = insn.operands
+            if len(ops) != 2:
+                return
+            size = ops[0].size or ops[1].size
+            vals = [self._operand_value(uc, insn, op, size) for op in ops]
+        except (StopIteration, UcError, KeyError, AttributeError):
+            return
+        if None in vals or vals[0] == vals[1]:
+            return
+        self._cmps[(address, vals[0], vals[1])] = size
+
+    def _operand_value(self, uc, insn, op, size):
+        mask = (1 << (8 * size)) - 1
+        if op.type == X86_OP_IMM:
+            return op.imm & mask
+        if op.type == X86_OP_REG:
+            return uc.reg_read(getattr(_ucx, "UC_X86_REG_" + insn.reg_name(op.reg).upper())) & mask
+        if op.type == X86_OP_MEM:
+            m = op.mem
+            addr = m.disp
+            if m.base == X86_REG_RIP:
+                addr += insn.address + insn.size
+            elif m.base:
+                addr += uc.reg_read(getattr(_ucx, "UC_X86_REG_" + insn.reg_name(m.base).upper()))
+            if m.index:
+                addr += m.scale * uc.reg_read(
+                    getattr(_ucx, "UC_X86_REG_" + insn.reg_name(m.index).upper()))
+            addr &= (1 << 64) - 1
+            return int.from_bytes(bytes(uc.mem_read(addr, size)), "little")
+        return None
 
     def _hook_block_coverage(self, uc, address, size, user_data):
         """--coverage-out: edges between basic blocks of the binary's own code."""
@@ -2253,6 +2301,10 @@ class Tracer:
         if insn is not None and self._pending_rax_watch is not None:
             self._watch_caller_rax(insn)
 
+        if insn is not None and insn.mnemonic == "cmp" and self._cmplog_on \
+                and self._cov_lo <= address < self._cov_hi:
+            self._log_cmp(uc, address, code)
+
         # RET = function exit
         if insn and insn.mnemonic == 'ret' and self.call_stack:
             (func_name, frame_ret_addr, entry_addr, nonce,
@@ -2981,6 +3033,7 @@ class Tracer:
                     self._cov_lo = min(s["vaddr"] for s in text)
                     self._cov_hi = max(s["vaddr"] + s["memsz"] for s in text)
                 self.mu.hook_add(UC_HOOK_BLOCK, self._hook_block_coverage)
+                self._cmplog_on = bool(getattr(self.args, "cmplog", False))
             if self.args.trace_memory:
                 self.mu.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, self._hook_mem)
             if self._deref_enabled():
@@ -3011,7 +3064,8 @@ class Tracer:
                 json.dump({"edges": sorted([a, b] for a, b in self._cov_edges),
                            "exit": self._program_exit,
                            "stdout": self._stdout.decode("latin-1"),
-                           "instructions": self.insn_count}, fh)
+                           "instructions": self.insn_count,
+                           "cmps": [[pc, sz, a, b] for (pc, a, b), sz in self._cmps.items()]}, fh)
         if self.json_f is not None:
             self.json_f.close()
 

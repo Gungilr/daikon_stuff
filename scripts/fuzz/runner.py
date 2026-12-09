@@ -21,12 +21,15 @@ def split_input(x):
     return [str(a) for a in x], None
 
 
-def trace_one(binary, argv, workdir, tag="cur", with_stdout=False):
+def trace_one(binary, argv, workdir, tag="cur", with_stdout=False, with_cmps=False):
     """Trace one input. Returns (edges: set, dtrace path, exit code or None)
-    (+ the program's stdout as modelled, when `with_stdout`)."""
+    (+ the program's stdout as modelled, when `with_stdout`)
+    (+ the logged comparisons [pc, size, a, b], when `with_cmps`)."""
     dt = os.path.join(workdir, f"{tag}.dtrace")
     cov = os.path.join(workdir, f"{tag}.cov")
     args = [binary, "-o", dt, *TRACER_FLAGS, "--coverage-out", cov, "--quiet"]
+    if with_cmps:
+        args.append("--cmplog")
     argv, stdin = split_input(argv)
     for a in argv:
         args.append("--program-arg=" + a)        # "=": a value like "-?" is not a flag
@@ -39,7 +42,11 @@ def trace_one(binary, argv, workdir, tag="cur", with_stdout=False):
         cli.main(args)
     d = json.load(open(cov))
     r = ({tuple(e) for e in d["edges"]}, dt, d.get("exit"))
-    return (*r, d.get("stdout", "")) if with_stdout else r
+    if with_stdout:
+        r = (*r, d.get("stdout", ""))
+    if with_cmps:
+        r = (*r, d.get("cmps", []))
+    return r
 
 
 def trace_batch(binary, inputs, workdir, tag="batch"):

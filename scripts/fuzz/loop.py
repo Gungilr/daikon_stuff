@@ -89,6 +89,8 @@ def copy_input(x):
 
 
 class Fuzzer:
+    I2S_SHARE = 0.5     # share of runs taken from the input-to-state queue when it is not empty
+
     def __init__(self, binary, seeds, config, rng, workdir, round_every=100):
         self.binary, self.config, self.rng, self.work = binary, config, rng, workdir
         self.seeds = [[int(x) for x in s] for s in seeds]
@@ -309,7 +311,13 @@ class Fuzzer:
         self.trusted = trusted
         self.final_invs = [v.key for v in self.invs]
 
+    def queue_i2s(self, x, cmps):
+        pass
+
     def next_input(self):
+        q = getattr(self, "i2s_queue", None)
+        if q and self.rng.random() < self.I2S_SHARE:
+            return q.pop(0)
         if self.config == "blind":
             return self.havoc(self.rng.choice(self.seeds))
         base = self.rng.choice(self.corpus)
@@ -341,7 +349,9 @@ class Fuzzer:
         self.rounds += 1
 
     def run_one(self, x):
-        edges, dt, _exit = runner.trace_one(self.binary, x, self.work)
+        i2s = getattr(self, "i2s", False)
+        res = runner.trace_one(self.binary, x, self.work, with_cmps=i2s)
+        edges, dt, _exit = res[:3]
         self.execs += 1
         self.executed.append(copy_input(x))
         new_edges = edges - self.edges
@@ -367,6 +377,8 @@ class Fuzzer:
                         self.found.add(v.key)
         if keep and self.config != "blind":
             self.corpus.append(x)
+            if i2s:
+                self.queue_i2s(x, res[3])
         self.curve.append((self.execs, len(self.edges), len(self.found)))
 
     def run(self, budget, challenge_share=0.4):
@@ -415,6 +427,8 @@ class StrFuzzer(Fuzzer):
         self.trusted, self.birth = set(), {}
         self.max_rounds = 99
         self.extra_chars = []
+        self.i2s = False
+        self.i2s_queue, self.i2s_tried, self.i2s_seen = [], {}, set()
 
     def _mut_str(self, t, limit, pool):
         r = self.rng
@@ -478,6 +492,72 @@ class StrFuzzer(Fuzzer):
     def challenges(self, inv, x):
         return []
 
+    # ------------------------------------------------- input-to-state (Redqueen)
+    I2S_PER_INPUT, I2S_QUEUE, I2S_POSITIONS = 8, 200, 4
+    PRINTABLE = set(range(32, 127)) | {9, 10}
+
+    @staticmethod
+    def _cmp_bytes(v, size):
+        """A compared value as the input bytes it could have come from: one
+        byte for a char (possibly widened by movzx/movsx), else its
+        little-endian bytes without high zero bytes. None if it cannot be
+        input text."""
+        if v < 256:
+            return bytes([v])
+        if size > 1 and v >= (1 << (8 * size)) - 128:      # a sign-extended char
+            return bytes([v & 0xFF])
+        b = v.to_bytes(size, "little").rstrip(b"\0")
+        return b if len(b) > 1 else None
+
+    def i2s_candidates(self, x, cmps):
+        """Redqueen's input-to-state step: where a comparison operand equals
+        bytes of the input, write the other operand there. One candidate per
+        (comparison, position), comparisons tried least often first, so every
+        comparison site gets its turn. A 0 byte written into an argument ends
+        it (C strings)."""
+        fields = [("argv", i, t) for i, t in enumerate(x["argv"])] + [("stdin", None, x["stdin"])]
+        cands = []
+        for pc, size, a, b in cmps:
+            for u, v in ((a, b), (b, a)):
+                bu, bv = self._cmp_bytes(u, size), self._cmp_bytes(v, size)
+                if bu is None or bv is None or len(bv) != len(bu) \
+                        or any(c not in self.PRINTABLE for c in bu) \
+                        or any(c not in self.PRINTABLE for c in bv.rstrip(b"\0")):
+                    continue
+                su, sv = bu.decode("latin-1"), bv.decode("latin-1")
+                for kind, i, t in fields:
+                    if "\0" in sv and kind == "stdin":
+                        continue
+                    p, n = t.find(su), 0
+                    while p >= 0 and n < self.I2S_POSITIONS:
+                        new = t[:p] + sv + t[p + len(su):]
+                        if "\0" in new:
+                            new = new[:new.index("\0")]
+                        y = copy_input(x)
+                        if kind == "argv":
+                            y["argv"][i] = new[:self.MAX_ARG]
+                        else:
+                            y["stdin"] = new[:self.MAX_STDIN]
+                        cands.append((self.i2s_tried.get((pc, sv), 0), self.rng.random(),
+                                      (pc, sv), y))
+                        p, n = t.find(su, p + 1), n + 1
+        cands.sort(key=lambda c: c[:2])
+        out = []
+        for _, _, key, y in cands:
+            k = json.dumps(y, sort_keys=True)
+            if k in self.i2s_seen:
+                continue
+            self.i2s_seen.add(k)
+            self.i2s_tried[key] = self.i2s_tried.get(key, 0) + 1
+            out.append(y)
+            if len(out) >= self.I2S_PER_INPUT:
+                break
+        return out
+
+    def queue_i2s(self, x, cmps):
+        self.i2s_queue.extend(self.i2s_candidates(x, cmps))
+        del self.i2s_queue[:-self.I2S_QUEUE]
+
 
 def main(argv=None):
     p = argparse.ArgumentParser()
@@ -490,6 +570,10 @@ def main(argv=None):
     p.add_argument("--round", type=int, default=100)
     p.add_argument("--first-trial", type=int, default=0)
     p.add_argument("--out", required=True)
+    p.add_argument("--i2s", action="store_true",
+                   help="string inputs: add Redqueen-style input-to-state mutation "
+                        "(comparison operands logged by the tracer); results are "
+                        "written as <config>-i2s_<trial>.json")
     a = p.parse_args(argv)
     seeds = [json.loads(l) for l in open(a.seeds) if l.strip()]
     os.makedirs(a.out, exist_ok=True)
@@ -497,6 +581,10 @@ def main(argv=None):
         with tempfile.TemporaryDirectory() as work:
             cls = StrFuzzer if isinstance(seeds[0], dict) else Fuzzer
             f = cls(a.binary, seeds, a.config, random.Random(1000 + t), work, a.round)
+            if a.i2s:
+                if cls is not StrFuzzer:
+                    p.error("--i2s needs string seeds ({\"argv\": ..., \"stdin\": ...})")
+                f.i2s = True
             t0 = time.time()
             f.run(a.budget)
             dur = time.time() - t0
@@ -508,8 +596,12 @@ def main(argv=None):
                "surprises": f.surprises,
                "mapping": {v: f.map.field(v) for v in sorted(f.map.cand)
                            if f.map.field(v) is not None}}
-        json.dump(res, open(os.path.join(a.out, f"{a.config}_{t}.json"), "w"))
-        print(f"{a.config} trial {t}: edges {len(f.edges)}  corpus {len(f.corpus)}  "
+        name = a.config + ("-i2s" if a.i2s else "")
+        res["config"] = name
+        if a.i2s:
+            res["i2s_generated"] = len(f.i2s_seen)
+        json.dump(res, open(os.path.join(a.out, f"{name}_{t}.json"), "w"))
+        print(f"{name} trial {t}: edges {len(f.edges)}  corpus {len(f.corpus)}  "
               f"violations {len(f.found)}  rounds {f.rounds}  {dur:.0f}s "
               f"(daikon {f.daikon_s:.0f}s)", flush=True)
     return 0

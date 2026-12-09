@@ -237,6 +237,10 @@ def build_parser():
     emu.add_argument("--coverage-out", metavar="PATH",
                      help="Write the basic-block edges executed in the binary's own code "
                           "(JSON), for coverage-guided fuzzing.")
+    emu.add_argument("--cmplog", action="store_true",
+                     help="With --coverage-out: also record the operand values of every "
+                          "`cmp` in the binary's own code (\"cmps\": [pc, size, a, b]), "
+                          "for input-to-state mutation.")
     heur.add_argument("--type-hints", metavar="PATH",
                       help="Tier 10: JSON of candidate C types per argument/return "
                            "(scripts/tracer/hints.py). A candidate's effect - char* "

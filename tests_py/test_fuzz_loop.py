@@ -224,3 +224,69 @@ def test_string_havoc_stays_within_limits():
         assert all(len(a) <= f.MAX_ARG for a in y["argv"])
         f.corpus.append(y)
     assert len({json.dumps(c) for c in f.corpus}) > 400
+
+
+SRC_CMP = r"""
+#include <stdio.h>
+int check(char *s) {
+    if (s[0] == '[' && s[1] == '^') return 2;   /* a two-character operator */
+    if (s[0] == '[') return 1;
+    return 0;
+}
+int main(int argc, char **argv) { putchar('0' + check(argv[1])); putchar('\n'); return 0; }
+"""
+
+
+@pytest.fixture(scope="module")
+def prog_cmp(tmp_path_factory):
+    d = tmp_path_factory.mktemp("cmp")
+    gcc = shutil.which("gcc")
+    if not gcc:
+        pytest.skip("gcc not available")
+    (d / "p.c").write_text(SRC_CMP)
+    subprocess.run([gcc, "-O0", "-no-pie", "-fno-stack-protector", "-w",
+                    "-o", str(d / "p.exe"), str(d / "p.c")], check=True)
+    return d
+
+
+def test_cmplog_records_the_input_byte_and_its_constant(prog_cmp, tmp_path):
+    import runner
+    exe = str(prog_cmp / "p.exe")
+    _e, _dt, _ex, cmps = runner.trace_one(exe, {"argv": ["[a"], "stdin": ""},
+                                          str(tmp_path), with_cmps=True)
+    pairs = {(a & 0xFF, b & 0xFF) for _pc, _sz, a, b in cmps}
+    assert (ord("a"), ord("^")) in pairs           # the byte after '[' vs '^'
+
+
+def test_input_to_state_writes_the_compared_constant(prog_cmp, tmp_path):
+    """End to end: from '[a', one input-to-state step reaches the branch that
+    needs '[^', which random single-character mutation rarely builds."""
+    import random
+    import runner
+    from loop import StrFuzzer
+    exe = str(prog_cmp / "p.exe")
+    f = StrFuzzer(exe, [{"argv": ["[a"], "stdin": ""}], "covinv", random.Random(0), str(tmp_path))
+    x = {"argv": ["[a"], "stdin": ""}
+    _e, _dt, _ex, cmps = runner.trace_one(exe, x, str(tmp_path), with_cmps=True)
+    cands = f.i2s_candidates(x, cmps)
+    assert {"argv": ["[^"], "stdin": ""} in cands
+    out = [runner.trace_one(exe, y, str(tmp_path), with_stdout=True)[3] for y in cands]
+    assert "2\n" in out
+
+
+def test_input_to_state_candidates():
+    import random
+    from loop import StrFuzzer
+    f = StrFuzzer("x", [{"argv": ["a"], "stdin": ""}], "covinv", random.Random(0), "/tmp")
+    x = {"argv": ["a$x", "b"], "stdin": "q\n"}
+    c = f.i2s_candidates(x, [
+        [0x10, 1, ord("x"), 0],              # x vs end of string: the argument ends there
+        [0x20, 4, ord("q"), ord("b")],       # a char widened to 4 bytes
+        [0x30, 4, 0xFFFFFF80, ord("z")],     # sign-extended 0x80: not text, skipped
+        [0x40, 4, 100000, 7],                # not input-shaped
+    ])
+    assert {"argv": ["a$", "b"], "stdin": "q\n"} in c
+    assert {"argv": ["a$x", "b"], "stdin": "b\n"} in c
+    assert {"argv": ["a$x", "q"], "stdin": "q\n"} in c   # the other direction
+    assert len(c) == len({json.dumps(y, sort_keys=True) for y in c}) == 3
+    assert f.i2s_candidates(x, [[0x10, 1, ord("x"), 0]]) == []   # never proposed twice
